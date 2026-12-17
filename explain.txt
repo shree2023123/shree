@@ -1,0 +1,987 @@
+Below is the clean, consolidated content for the Word document covering all four SQL scripts. I’ve organized each script with SQL code first, followed by its explanation, then included the overall execution sequence, dependencies, migration considerations, and open questions.
+
+Important: The explanations are based on the four scripts reviewed earlier. Where the original SQL text is not available verbatim, I have included representative SQL patterns rather than presenting reconstructed code as the original script.
+Four SQL Scripts – Data Migration Assessment and Load Sizing
+1. Overall purpose
+These four SQL scripts support the assessment and sizing activities for migrating data from three source databases:
+Script	Source database	Primary purpose
+00 – Preflight validation	hubservices_repl	Validate database, tables, columns, and reference data
+01 – HubServices sizing	hubservices_repl	Identify migration scope and estimate target record volumes
+02 – CaseManager sizing	casemanager_repl	Profile case status, closure information, patient details, and historical relationships
+03 – CMM2 sizing	cmm_repl	Profile historical prior authorization (PA) requests and assess migration feasibility
+The scripts are primarily read-only assessment and profiling scripts. They help the team understand source data quality, migration scope, target table volumes, dependencies, and potential issues before implementing the actual migration.
+2. Script 00 – HubServices Preflight Validation
+File: 00_preflight_hubservices_repl.sql
+
+Database: hubservices_repl
+2.1 Purpose
+This script validates whether the HubServices source database is ready for the migration assessment.
+
+Before executing the main sizing script, we need to confirm:
+- The correct SQL Server and database are being accessed.
+- Required source tables exist.
+- Required columns exist.
+- Expected reference and lookup values are available.
+- Basic source data conditions can be evaluated.
+This script does not migrate records or modify permanent source tables.
+2.2 SQL code – Database and server validation
+Representative SQL:
+SELECT
+    @@SERVERNAME AS ServerName,
+    DB_NAME() AS DatabaseName,
+    @@VERSION AS SQLServerVersion;
+
+
+Explanation
+
+This query identifies the SQL Server instance, current database, and SQL Server version.
+
+It helps confirm that the script is running against the correct environment and database.
+
+Expected database:
+
+hubservices_repl
+2.3 SQL code – Required table validation
+Representative SQL:
+SELECT
+    t.name AS TableName
+FROM sys.tables t
+WHERE t.name IN
+(
+    'cases',
+    'people',
+    'service_requests',
+    'activities',
+    'brands',
+    'brand_groups',
+    'brand_groups_users'
+);
+
+
+Explanation
+
+This query checks whether the required source tables are available.
+
+If a required table is missing, the main sizing script may fail or produce incomplete results.
+
+The expected result is that all required tables are present.
+2.4 SQL code – Required column validation
+Representative SQL:
+SELECT
+    TABLE_NAME,
+    COLUMN_NAME
+FROM INFORMATION_SCHEMA.COLUMNS
+WHERE TABLE_NAME IN
+(
+    'cases',
+    'people',
+    'service_requests'
+);
+
+
+Explanation
+
+This query retrieves column information for the required tables.
+
+It helps identify:
+- Missing columns.
+- Differences between expected and actual source schemas.
+- Potential schema changes between environments.
+The expected missing-column validation result should be empty.
+2.5 SQL code – Reference data validation
+Representative SQL:
+SELECT *
+FROM person_types;
+
+SELECT *
+FROM phone_types;
+
+SELECT *
+FROM case_assignment_types;
+
+SELECT *
+FROM assignment_identifier_types;
+
+SELECT *
+FROM persona_types;
+
+
+Explanation
+
+This section validates reference and lookup data used by the migration.
+
+Examples include:
+- Patient person type.
+- Field Reimbursement Manager assignment type.
+- NPI identifier type.
+- Patient key identifier type.
+- Home, work, and cell phone types.
+These values are important because the main sizing script uses them to identify the correct source records.
+
+If a lookup value is missing or named differently, the scope queries may exclude valid records.
+2.6 SQL code – Basic data quality checks
+Representative SQL:
+SELECT
+    COUNT(*) AS TotalCases,
+    SUM(CASE WHEN is_test_case IS NULL THEN 1 ELSE 0 END)
+        AS NullTestCaseCount,
+    SUM(CASE WHEN brand_id IS NULL THEN 1 ELSE 0 END)
+        AS NullBrandCount
+FROM cases;
+
+
+Explanation
+
+This query profiles basic case-level data quality.
+
+It identifies:
+- Total cases.
+- Cases with NULL is_test_case.
+- Cases with NULL brand_id.
+These checks help identify potential migration exclusions and incomplete records.
+Expected outcome of Script 00
+Script 00 should establish that the source environment and required schema are available before proceeding to Script 01.
+3. Script 01 – HubServices Data Load Sizing
+File: 01_hubservices_load_sizing_tsql.sql
+
+Database: hubservices_repl
+3.1 Purpose
+This is the primary HubServices migration sizing script.
+
+Its purpose is to identify the records that are eligible for migration and estimate how many records will be created in the target application.
+
+It profiles the following areas:
+- Cases.
+- Patients.
+- Patient identifiers.
+- Patient addresses and contacts.
+- Application users.
+- Service requests.
+- Activities and activity details.
+- Providers and provider locations.
+- FRM territories.
+- Migration cross-reference records.
+The script also checks source data quality against expected target data requirements.
+3.2 Important migration scope rules
+Before looking at the individual SQL sections, it is important to understand how migration scope is determined.
+
+FRM program identification
+
+A program is considered an FRM program if its brand group has at least one user assigned the Field Reimbursement Manager assignment type.
+
+Case eligibility
+
+A case is considered eligible when:
+- The case is not deleted.
+- The case is not a test case.
+- The case belongs to an FRM program.
+NULL values in is_test_case are treated as test cases and excluded.
+
+24-month migration window
+
+A case is considered within the 24-month window if either:
+- The case itself was updated within the last 24 months, or
+- One of its service requests was updated within the last 24 months.
+Migrated services
+
+The main service scope includes:
+- PA.
+- Medical PA.
+- Hub Enrollment.
+These rules determine which records are included in the subsequent sizing queries.
+3.3 SQL code – Configuration and scope preparation
+Representative SQL:
+DECLARE @WindowStartUtc DATETIME2 =
+    DATEADD(MONTH, -24, SYSUTCDATETIME());
+
+CREATE TABLE #config
+(
+    WindowStartUtc DATETIME2,
+    PatientPersonTypeId INT
+);
+
+INSERT INTO #config
+(
+    WindowStartUtc,
+    PatientPersonTypeId
+)
+VALUES
+(
+    @WindowStartUtc,
+    1
+);
+
+
+Explanation
+
+This section establishes the common migration configuration.
+
+It defines:
+- The beginning of the 24-month lookback period.
+- The patient person type.
+- Other reference values used throughout the script.
+The actual script uses multiple temporary tables to store the configuration and scope information.
+3.4 SQL code – Identify FRM programs
+Representative SQL:
+SELECT DISTINCT
+    bgu.brand_group_id
+INTO #frm_programs
+FROM brand_groups_users bgu
+JOIN case_assignment_types cat
+    ON bgu.case_assignment_type_id = cat.id
+WHERE cat.name = 'Field Reimbursement Manager';
+
+
+Explanation
+
+This query identifies the brand groups associated with FRM users.
+
+The resulting list is stored in a temporary table and reused when identifying eligible cases.
+
+This is important because the migration is not intended to include every program in HubServices.
+
+Only programs that satisfy the FRM criteria are included in the defined migration scope.
+3.5 SQL code – Identify eligible cases
+Representative SQL:
+SELECT
+    c.id,
+    c.case_key,
+    c.brand_id,
+    c.updated_at
+INTO #scope_cases
+FROM cases c
+JOIN #frm_programs fp
+    ON c.brand_group_id = fp.brand_group_id
+WHERE c.deleted_at IS NULL
+  AND c.is_test_case = 0;
+
+
+Explanation
+
+This query identifies the cases eligible for migration.
+
+It excludes:
+- Deleted cases.
+- Test cases.
+- Cases outside the identified FRM programs.
+The actual script also evaluates the 24-month window using the case update date and associated service request update dates.
+
+The resulting temporary table becomes the foundation for downstream patient, service request, and activity sizing.
+3.6 SQL code – Identify patients
+Representative SQL:
+SELECT DISTINCT
+    p.id,
+    p.first_name,
+    p.last_name,
+    p.date_of_birth
+INTO #scope_patients
+FROM people p
+JOIN case_people cp
+    ON cp.person_id = p.id
+JOIN #scope_cases sc
+    ON sc.id = cp.case_id
+WHERE p.deleted_at IS NULL;
+
+
+Explanation
+
+This section identifies patients associated with eligible cases.
+
+It checks:
+- Whether the person is a patient.
+- Whether the patient is associated with an eligible case.
+- Whether the patient is active and not deleted.
+The patient population is used for subsequent sizing of patient records, identifiers, addresses, and contacts.
+3.7 SQL code – Identify service requests
+Representative SQL:
+SELECT
+    sr.id,
+    sr.case_id,
+    sr.service_type_id,
+    sr.source_identifier,
+    sr.updated_at
+INTO #scope_service_requests
+FROM service_requests sr
+JOIN #scope_cases sc
+    ON sr.case_id = sc.id
+WHERE sr.deleted_at IS NULL;
+
+
+Explanation
+
+This section identifies service requests associated with eligible cases.
+
+The actual script additionally filters for the three migrated service types:
+- PA.
+- Medical PA.
+- Hub Enrollment.
+It also evaluates service request update dates to determine whether a case falls within the 24-month window.
+
+The source identifier is profiled because it may be used to match records with other source systems.
+3.8 SQL code – Identify activities
+Representative SQL:
+SELECT
+    a.id,
+    a.service_request_id,
+    a.created_at,
+    a.updated_at
+INTO #scope_activities
+FROM activities a
+JOIN #scope_service_requests sr
+    ON sr.id = a.service_request_id;
+
+
+Explanation
+
+This section identifies activities associated with the eligible service requests.
+
+Activities represent interactions or work performed as part of a service request.
+
+The script also profiles activity attempts and related records.
+
+This information helps estimate the target volumes for:
+- ACTIVITY.
+- ACTIVITY_DETAIL.
+- ACTIVITY_STATUS_REASON.
+- ACTIVITY_NOTE.
+The sizing logic considers one activity detail record per activity where applicable.
+3.9 SQL code – Target record sizing
+Representative SQL:
+SELECT
+    'PATIENT' AS TargetTable,
+    COUNT(*) AS EstimatedTargetRows
+FROM #scope_patients
+
+UNION ALL
+
+SELECT
+    'SERVICE',
+    COUNT(*)
+FROM #scope_service_requests
+
+UNION ALL
+
+SELECT
+    'ACTIVITY',
+    COUNT(*)
+FROM #scope_activities;
+
+
+Explanation
+
+This section estimates how many target records will be generated from the source data.
+
+The actual script includes a broader set of target entities.
+Target entity	Source data used
+APP_USER	Application users
+PATIENT	Patient records
+PATIENT_ADDRESS	Patient addresses
+PATIENT_CONTACT	Patient phone/email contacts
+ATTRIBUTE_VALUE	Patient attributes
+PATIENT_CASE	Patient-to-case relationships
+SERVICE	Service requests
+ACTIVITY	Activities
+ACTIVITY_DETAIL	Activity details
+ACTIVITY_STATUS_REASON	Activity status and reason information
+ACTIVITY_NOTE	Activity notes
+PROVIDER_CONTACT	Provider contact information
+PROVIDER_LOCATION	Provider office locations
+TERRITORY	FRM territory information
+USER_TERRITORY	User-to-territory relationships
+Some entities have broader source counts and may not be filtered by the same case scope. These must be reviewed separately before finalizing migration volumes.
+3.10 SQL code – Patient key validation
+Representative SQL:
+SELECT
+    person_id,
+    COUNT(*) AS PatientKeyCount
+FROM people_identifiers
+WHERE identifier_type_id = @PatientKeyTypeId
+GROUP BY person_id
+HAVING COUNT(*) <> 1;
+
+
+Explanation
+
+This is one of the most important data quality checks.
+
+The target patient key is expected to satisfy these requirements:
+- Must not be NULL.
+- Must be unique.
+- Must be no longer than 12 characters.
+- Must follow the expected P- plus six alphanumeric characters format.
+The script checks patients with:
+- No patient key.
+- Multiple patient keys.
+- Duplicate or shared patient keys.
+- Invalid key formats.
+- Keys exceeding the target column length.
+Any violations should be investigated before migration because they can cause record matching and loading failures.
+3.11 SQL code – Patient data quality checks
+Representative SQL:
+SELECT
+    COUNT(*) AS TotalPatients,
+    SUM(CASE WHEN date_of_birth IS NULL THEN 1 ELSE 0 END)
+        AS MissingDOB,
+    SUM(CASE WHEN gender IS NULL THEN 1 ELSE 0 END)
+        AS MissingGender
+FROM #scope_patients;
+
+
+Explanation
+
+This section identifies incomplete patient attributes.
+
+Other checks include:
+- First and middle name lengths.
+- Patients associated with multiple cases.
+- Missing identifiers.
+- Address length.
+- Phone number format.
+- Email format.
+- Multiple patient addresses.
+These checks help identify data transformation and cleansing requirements.
+3.12 SQL code – Service request profiling
+Representative SQL:
+SELECT
+    service_type_id,
+    COUNT(*) AS ServiceRequestCount
+FROM #scope_service_requests
+GROUP BY service_type_id;
+
+
+Explanation
+
+This section provides service request counts by service type and program.
+
+It also checks:
+- Missing case relationships.
+- NULL source identifiers.
+- Source identifiers exceeding the target length.
+- Service requests updated during the migration window.
+The source identifier is especially important for matching PA and Medical PA records with the CMM2 source.
+3.13 SQL code – FRM territory sizing
+Representative SQL:
+SELECT
+    brand_id,
+    COUNT(*) AS TerritoryCount
+FROM territories
+GROUP BY brand_id;
+
+
+Explanation
+
+This section estimates the FRM territory-related target records.
+
+The actual script uses the latest ZIP upload per brand, active territory information, and NPI assignments.
+
+It profiles:
+- Territories.
+- User-to-territory relationships.
+- Territory mappings.
+- Territory mapping load batch placeholders.
+- Invalid ZIP codes.
+- Invalid NPIs.
+- NPIs without a matching territory.
+If an NPI does not have a territory, the migration design may need to create a synthetic territory.
+3.14 SQL code – Migration cross-reference sizing
+Representative SQL:
+SELECT
+    COUNT(*) AS TargetRows
+FROM #scope_patients;
+
+
+Explanation
+
+Migration cross-reference tables are used to maintain the relationship between source records and their corresponding target records.
+
+The script considers two possible approaches:
+
+Row-level XREF
+
+One cross-reference row for every target record.
+
+Field-level XREF
+
+One cross-reference row for every mapped field, plus a row-level reference.
+
+For example:
+- Target PATIENT records: 100,000.
+- Mapped fields: 5.
+- Field-level XREF estimate: 100,000 × (5 + 1) = 600,000 rows.
+These are alternative sizing approaches. The script does not establish which design has been selected.
+Important observations for Script 01
+1. The script uses temporary tables, so the initial scope-building section must be executed in the same SQL session as the subsequent sections.
+2. It uses READ UNCOMMITTED, which can read uncommitted data and produce inconsistent counts.
+3. Some target entity counts are not restricted to the eligible case population.
+4. Provider case-location counts are upper-bound estimates before MDM matching.
+5. The script header indicates it has not been executed against the actual server. Therefore, the counts are estimates or intended outputs, not verified migration volumes.
+4. Script 02 – CaseManager Data Load Sizing
+File: 02_casemanager_load_sizing_tsql.sql
+
+Database: casemanager_repl
+4.1 Purpose
+This script profiles the CaseManager source database.
+
+CaseManager provides additional information that is required to enrich HubServices migration records.
+
+The primary purpose is to identify:
+- Case status.
+- Case closure date.
+- Case closure reasons.
+- Case delays.
+- Patient details.
+- Patient date of birth.
+- Historical patient merges.
+- Preferred PA information, if included in the first release.
+The script is designed to support enrichment of HubServices records using the common case_key.
+4.2 SQL code – Validate CaseManager tables
+Representative SQL:
+SELECT
+    TABLE_NAME
+FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_NAME IN
+(
+    'cases',
+    'case_closures',
+    'case_closure_reasons',
+    'case_delays',
+    'case_delay_types',
+    'case_duplicates',
+    'case_items',
+    'patients',
+    'patient_details'
+);
+
+
+Explanation
+
+This section validates whether the expected CaseManager tables exist.
+
+It also checks required columns.
+
+The actual script includes additional tables and columns related to closure reasons, delay reasons, preferredness overrides, and source types.
+
+If required objects are missing, the schema assumptions must be reviewed before proceeding.
+4.3 SQL code – Determine case closure status
+Representative SQL:
+SELECT
+    c.case_key,
+    CASE
+        WHEN cc.case_id IS NOT NULL THEN 'CLOSED'
+        WHEN c.archived_at IS NOT NULL THEN 'CLOSED'
+        ELSE 'OPEN'
+    END AS CaseStatus,
+    cc.created_at AS ClosedAt
+FROM cases c
+LEFT JOIN case_closures cc
+    ON cc.case_id = c.id
+   AND cc.deleted_at IS NULL;
+
+
+Explanation
+
+This section determines whether a case is open or closed.
+
+The business rules are:
+- If a non-deleted closure record exists, the case is closed.
+- The earliest closure record timestamp is used as the closed date.
+- If the case has an archived timestamp but no closure record, it is also treated as closed.
+- Otherwise, the case remains open.
+The actual script uses MIN(created_at) to determine the earliest closure date.
+
+This information is important because HubServices may not contain the complete case closure information needed by the target system.
+4.4 SQL code – Identify active case delays
+Representative SQL:
+SELECT
+    cd.case_id,
+    cd.started_at,
+    cd.resumed_at
+FROM case_delays cd
+WHERE cd.started_at <= SYSUTCDATETIME()
+  AND cd.resumed_at IS NULL;
+
+
+Explanation
+
+This section identifies cases that are currently delayed.
+
+A case with an active delay remains OPEN but receives a delayed classification.
+
+This distinction is important:
+- A delayed case is not necessarily closed.
+- An active delay should not automatically change the case status to CLOSED.
+The script also profiles delay types, reasons, and sub-reasons.
+4.5 SQL code – Validate case keys
+Representative SQL:
+SELECT
+    UPPER(LTRIM(RTRIM(case_key))) AS NormalizedCaseKey,
+    COUNT(*) AS RecordCount
+FROM cases
+WHERE is_test_case = 0
+GROUP BY
+    UPPER(LTRIM(RTRIM(case_key)))
+HAVING COUNT(*) > 1;
+
+
+Explanation
+
+This section profiles CaseManager case keys.
+
+The expected key format is:
+
+C- followed by six alphanumeric characters.
+
+The script normalizes case keys using uppercase and trimming.
+
+The normalized key is intended to match the corresponding HubServices case_key.
+
+Because the databases are separate, the comparison may require exporting the normalized keys from both databases and comparing them outside the database.
+4.6 SQL code – Retrieve latest patient details
+Representative SQL:
+WITH LatestPatientDetails AS
+(
+    SELECT
+        patient_id,
+        date_of_birth,
+        ROW_NUMBER() OVER
+        (
+            PARTITION BY patient_id
+            ORDER BY created_at DESC, id DESC
+        ) AS rn
+    FROM patient_details
+)
+SELECT
+    patient_id,
+    date_of_birth
+FROM LatestPatientDetails
+WHERE rn = 1;
+
+
+Explanation
+
+A patient may have multiple historical detail records.
+
+This query uses ROW_NUMBER() to identify the latest patient detail record.
+
+The ordering is:
+1. Latest created_at.
+2. Highest id when timestamps are the same.
+Only the most recent record is selected.
+
+The latest CaseManager DOB can be used as a fallback when the HubServices DOB is missing, subject to confirmation of the source-of-truth rule.
+4.7 SQL code – Patient merge profiling
+Representative SQL:
+SELECT
+    id AS PatientId,
+    merged_into_id,
+    cmm_patient_id
+FROM patients
+WHERE merged_into_id IS NOT NULL;
+
+
+Explanation
+
+This section identifies historical patient merges.
+
+The merged_into_id column indicates that one patient record has been merged into another patient record.
+
+The migration team needs to understand:
+- Which patient record is the original record.
+- Which patient record is the surviving record.
+- Whether historical references should point to the surviving patient.
+- How the CaseManager patient relates to the HubServices patient key.
+This is important to avoid creating duplicate patient records in the target system.
+4.8 SQL code – Historical merge and preferred PA profiling
+Representative SQL:
+SELECT *
+FROM case_duplicates;
+
+SELECT *
+FROM case_items;
+
+
+Explanation
+
+This section is conditional on whether Product includes historical merge and preferred PA functionality in release 1.
+
+It profiles:
+- Historical duplicate case relationships.
+- Preferred and non-removed case items.
+- Preferredness overrides.
+- Source identifiers.
+- Source identifier length.
+These records may be needed to support historical relationships or preferred PA information in the target system.
+
+They should not automatically be included in the first release without Product confirmation.
+Important observations for Script 02
+1. CaseManager is a separate database from HubServices.
+2. The main integration key is the normalized case_key.
+3. Case closure and archived status must be evaluated together.
+4. Active delays do not automatically mean a case is closed.
+5. Patient DOB fallback rules must be confirmed.
+6. Historical merges and preferred PA information are conditional scope items.
+5. Script 03 – CMM2 Data Load Sizing
+File: 03_cmm2_load_sizing_tsql.sql
+
+Database: cmm_repl
+5.1 Purpose
+This script profiles the CMM2 source database to evaluate whether historical Prior Authorization (PA) information can be migrated into the target system.
+
+It is mainly used when Product selects option B or C for including historical PA information before cutover.
+
+The script analyzes:
+- Historical PA requests.
+- Request creation dates.
+- Current workflow status.
+- Workflow history.
+- PA metadata.
+- Drug and plan identifiers.
+- Prescriber information.
+- NPI and ZIP data.
+- PA identifier matching with HubServices.
+This script performs sizing and profiling; it is not the actual data migration loader.
+5.2 SQL code – Inspect source schema
+Representative SQL:
+SELECT
+    TABLE_NAME,
+    COLUMN_NAME,
+    DATA_TYPE,
+    CHARACTER_MAXIMUM_LENGTH
+FROM INFORMATION_SCHEMA.COLUMNS
+WHERE TABLE_NAME IN
+(
+    'T_Requests',
+    'T_RequestCurrentWorkflow',
+    'T_RequestWorkflow',
+    'T_WorkflowCategory'
+);
+
+
+Explanation
+
+This section retrieves the actual source table structure.
+
+It validates:
+- Available columns.
+- Data types.
+- Column lengths.
+- Schema differences.
+This is important because the script uses expected CMM2 table and column names that must be confirmed against the actual database.
+5.3 SQL code – Historical PA request sizing
+Representative SQL:
+SELECT
+    YEAR(created_at) AS RequestYear,
+    COUNT(*) AS RequestCount
+FROM T_Requests
+WHERE deleted = 0
+  AND is_test = 0
+GROUP BY YEAR(created_at)
+ORDER BY RequestYear;
+
+
+Explanation
+
+This section counts historical PA requests by creation year.
+
+The loadable population excludes:
+- Deleted requests.
+- Test requests.
+Unlike the HubServices 24-month scope, this section evaluates PA requests across all available years.
+
+This helps the team estimate the volume of historical PA data that may need to be loaded.
+5.4 SQL code – Determine current workflow status
+Representative SQL:
+SELECT
+    r.id AS RequestId,
+    wc.name AS WorkflowCategory
+FROM T_Requests r
+JOIN T_RequestCurrentWorkflow rcw
+    ON rcw.request_id = r.id
+JOIN T_RequestWorkflow rw
+    ON rw.id = rcw.workflow_id
+JOIN T_WorkflowCategory wc
+    ON wc.id = rw.workflow_category_id;
+
+
+Explanation
+
+This section identifies the current workflow category for each PA request.
+
+The relationship is:
+Workflow relationship
+T_Requests
+
+T_RequestCurrentWorkflow
+
+T_RequestWorkflow
+
+T_WorkflowCategory
+
+
+The workflow category is used to determine whether the PA is in an open or closed state.
+
+The script also checks whether workflow category names exceed the proposed target status field length.
+
+This may require a short-code mapping or transformation.
+5.5 SQL code – Workflow history sizing
+Representative SQL:
+SELECT
+    COUNT(*) AS WorkflowHistoryCount
+FROM T_RequestWorkflow
+WHERE created_at >= DATEADD
+(
+    MONTH,
+    -24,
+    SYSUTCDATETIME()
+);
+
+
+Explanation
+
+This section estimates the volume of workflow history created within the last 24 months.
+
+The purpose is to understand whether historical workflow information should be migrated.
+
+The script identifies SERVICE_STATUS_HISTORY as a possible target, but its inclusion in release 1 is not established.
+
+Product and mapping teams must confirm whether workflow history is required.
+5.6 SQL code – PA metadata quality checks
+Representative SQL:
+SELECT
+    COUNT(*) AS TotalRequests,
+    SUM(CASE WHEN drug_DDID_text IS NULL THEN 1 ELSE 0 END)
+        AS MissingDrugID,
+    SUM(CASE WHEN plan_id_text IS NULL THEN 1 ELSE 0 END)
+        AS MissingPlanID,
+    SUM(CASE WHEN prescriber_zip IS NULL THEN 1 ELSE 0 END)
+        AS MissingPrescriberZIP
+FROM T_Requests
+WHERE deleted = 0
+  AND is_test = 0;
+
+
+Explanation
+
+This section profiles the quality of PA metadata.
+
+It checks:
+- Drug identifier.
+- Plan identifier.
+- Prescriber ZIP.
+- NPI.
+- Line of business.
+- PA identifier length.
+- Invalid NPI values.
+- Normalized PA identifier uniqueness.
+These checks help identify whether the source data can be mapped to the proposed target fields without truncation or validation failures.
+5.7 SQL code – Match HubServices PA records with CMM2
+Representative SQL:
+SELECT
+    hs.source_identifier,
+    cmm.id AS CMMRequestId
+FROM HubServicesPA hs
+LEFT JOIN CMM2Requests cmm
+    ON UPPER(LTRIM(RTRIM(hs.source_identifier))) =
+       UPPER(LTRIM(RTRIM(cmm.id)));
+
+
+Explanation
+
+This is one of the most important integration checks between HubServices and CMM2.
+
+The objective is to determine whether PA identifiers from HubServices can be matched to CMM2 request IDs.
+
+The comparison uses normalized identifiers.
+
+The script assesses:
+- Matching PA identifiers.
+- Unmatched HubServices PA identifiers.
+- Potential formatting differences.
+- Missing or invalid identifiers.
+Unmatched identifiers must be investigated because they may represent missing historical PA records or identifier mapping problems.
+
+The actual comparison section is commented out and requires a DBA-approved scratch schema or exported datasets to complete the cross-database comparison.
+5.8 Historical PA migration options
+The script supports evaluation of different PA migration approaches.
+Option	Description
+A	Load open PAs from the CMM Graph query; closed PAs are represented as SERVICE records only
+B	Include historical PA content from CMM2
+C	Include historical PA content from CMM2 under an alternative product/mapping approach
+The precise difference between options B and C is not established by the SQL script. Product and mapping documentation must define the selected option.
+Important observations for Script 03
+1. CMM2 is a separate source database.
+2. The script evaluates historical PA records across all years.
+3. Workflow history migration is not automatically included.
+4. PA identifiers must be reconciled with HubServices.
+5. Data type and length compatibility must be confirmed.
+6. The selected historical PA option must be approved by Product.
+6. End-to-end execution sequence
+The recommended assessment sequence is:
+1. Script 00 – HubServices preflight
+   
+   Validate server, database, required tables, columns, and lookup values.
+2. Script 01 – HubServices sizing
+   
+   Build migration scope and estimate patients, cases, service requests, activities, providers, territories, and target records.
+3. Script 02 – CaseManager sizing
+   
+   Profile case closure, status, delays, patient details, DOB, and historical merge information.
+4. Script 03 – CMM2 sizing
+   
+   Profile historical PA requests, workflow status, metadata, and PA identifier matching.
+
+6.1 Cross-source integration keys
+Source relationship	Matching key	Purpose
+HubServices ↔ CaseManager	case_key	Enrich cases with status and closure details
+HubServices ↔ CMM2	source_identifier ↔ T_Requests.id	Match PA records
+HubServices patient ↔ CaseManager patient	Patient key / patient mapping	Enrich DOB and resolve historical merges
+7. Key migration risks and decisions
+Area	Risk or open question	Required action
+Patient key	Missing, duplicate, or invalid patient keys	Resolve before loading
+Case key	Different formatting across databases	Normalize and reconcile
+Case status	Closure and archive rules	Confirm with business
+Case delays	Active delay versus closed status	Preserve correct business meaning
+Patient DOB	Conflicting values across sources	Define source precedence
+Patient merges	Duplicate and retired patient records	Define survivor mapping
+Service requests	Missing or oversized source identifiers	Resolve before integration
+Provider mapping	MDM match may reduce target counts	Validate final mapping
+FRM territories	NPI without territory	Decide whether synthetic territories are allowed
+Workflow history	May be excluded from release 1	Obtain Product approval
+Historical PA	Option A, B, or C	Confirm scope and mapping
+XREF	Row-level or field-level design	Confirm target architecture
+8. Important technical considerations
+1. Temporary tables: Script 01 uses temporary tables. Execute the scope preparation section and subsequent sizing sections in the same SQL session.
+
+2. Read isolation: Script 01 uses READ UNCOMMITTED. Results may include uncommitted or inconsistent data if source transactions are running.
+
+3. Source database separation: HubServices, CaseManager, and CMM2 are separate databases. Cross-database reconciliation may require exports or approved staging tables.
+
+4. Target data types: Source field lengths must be compared with target column lengths to avoid truncation.
+
+5. Actual execution: The reviewed script headers indicate that the sizing scripts have not been run against the actual server. Final row counts must be generated and validated in the appropriate environments.
+
+6. Assessment versus migration: These scripts estimate and validate data. They do not represent the complete production ETL/load implementation.
+9. Glossary
+Term	Meaning
+Preflight	Initial validation before executing the main assessment
+Sizing	Estimating the number of source and target records
+FRM	Field Reimbursement Manager
+PA	Prior Authorization
+CMM2	Case Management-related source system used for historical PA assessment
+XREF	Cross-reference between source and target records
+MDM	Master Data Management
+NPI	National Provider Identifier
+DOB	Date of Birth
+CMM	CaseManager
+Source identifier	Identifier used to connect records across systems
+Temporary table	Session-specific SQL table used to store intermediate results
+Workflow category	Current business process status of a PA request
+10. Final understanding
+The four scripts together establish the data migration assessment foundation.
+- Script 00 confirms that HubServices has the expected database objects and reference data.
+- Script 01 identifies the HubServices migration population and estimates target record volumes.
+- Script 02 provides additional case and patient information from CaseManager.
+- Script 03 evaluates historical PA information from CMM2 and its relationship with HubServices.
+The overall objective is to understand what data should be migrated, how much data is involved, how source systems relate to each other, what data quality problems exist, and which business decisions must be finalized before the actual migration implementation.
+
+One important limitation: This is a complete explanatory draft, but it is not a verbatim reproduction of all four SQL files. For a final technical document containing every original SQL statement followed by its explanation, the four original .sql files need to be available again.
